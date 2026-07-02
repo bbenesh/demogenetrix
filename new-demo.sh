@@ -18,6 +18,7 @@
 # Usage:
 #   ./new-demo.sh                 interactive wizard, then build
 #   ./new-demo.sh --dry-run       show the plan without changing anything
+#   ./new-demo.sh --teardown [P]  delete a sandbox (Lagoon + GitHub + local dir)
 #   ./new-demo.sh --no-gum        force plain prompts (no gum)
 #   ./new-demo.sh --help
 # =============================================================================
@@ -37,6 +38,8 @@ fi
 # --- Global state (init everything so set -u never bites) --------------------
 DRY_RUN=false
 NO_GUM="${NO_GUM:-0}"
+DO_TEARDOWN=false
+TEARDOWN_PROJECT=""
 PROJECT=""
 STACK=""
 LAGOON_CTX="$DEFAULT_LAGOON"
@@ -458,9 +461,17 @@ st_local_drupal() {
   rm -f "$dump"
   ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush cr ) >>"$LOG_FILE" 2>&1 || true
 
-  # --- Files: best-effort (umami images). Don't fail the stage if it errors. -
-  ( cd "$PROJECT_DIR" && lagoon-sync sync files -p "$PROJECT" -e "$PROD_ENV" -y ) >>"$LOG_FILE" 2>&1 \
-    || warn "files sync skipped (lagoon-sync issue) — DB/UUID synced; some images may 404"
+  # --- Files: pull umami images via tar over lagoon ssh (base64 = binary-safe).
+  #     Best-effort; never fails the stage. Avoids broken lagoon-sync entirely.
+  local fdst="$PROJECT_DIR/web/sites/default/files"
+  mkdir -p "$fdst" 2>/dev/null || true
+  if lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" \
+       -C "cd /app/web/sites/default/files 2>/dev/null && tar cz . 2>/dev/null | base64" 2>>"$LOG_FILE" \
+       | base64 -d 2>>"$LOG_FILE" | tar xz -C "$fdst" >>"$LOG_FILE" 2>&1; then
+    log "Pulled prod files into web/sites/default/files"
+  else
+    warn "files pull skipped (non-fatal) — DB/UUID synced; some images may 404 locally"
+  fi
 
   # --- Verify the whole point: local + prod share one UUID ------------------
   local luid ruid
@@ -604,10 +615,80 @@ finish() {
 }
 
 # =============================================================================
+# TEARDOWN  (--teardown [project])
+# =============================================================================
+run_teardown() {
+  local project="$1"
+  header "Teardown a sandbox"
+  if [ -z "$project" ]; then
+    project="$(slugify "$(ask 'Project to tear down:' '')")"
+  fi
+  [ -n "$project" ] || die "A project name is required."
+
+  local ctxs ctx
+  ctxs="$(lagoon config list --output-json 2>/dev/null | jq -r '.data[]?.name' 2>/dev/null | sed -e 's/([^)]*)//g' -e 's/[[:space:]]*$//')"
+  [ -n "$ctxs" ] || ctxs="amazeeio test6"
+  # shellcheck disable=SC2086  # intentional word-split into menu options
+  ctx="$(choose 'Lagoon instance:' $ctxs)"
+  [ -n "$ctx" ] || ctx="$DEFAULT_LAGOON"
+
+  local dir="$SANDBOX_ROOT/$project" repo="$GITHUB_ORG/$project"
+  printf '\n  Will attempt to DELETE (irreversible):\n'
+  printf '    - Lagoon project + all environments:  %s  (on %s)\n' "$project" "$ctx"
+  printf '    - GitHub repo:                        %s\n' "$repo"
+  printf '    - Local directory:                    %s\n' "$dir"
+  echo
+  if $DRY_RUN; then dim "[dry-run] nothing will be deleted."; exit 0; fi
+  confirm "Tear this down?" || die "Aborted."
+
+  # 1. Local containers
+  if [ -d "$dir" ]; then
+    run "Stopping local containers" bash -c "cd '$dir' && docker-compose down -v" || true
+  fi
+
+  # 2. Lagoon: delete every environment, then the project
+  local envs e
+  envs="$(lagoon -l "$ctx" list environments -p "$project" --output-json 2>/dev/null | jq -r '.data[]?.name' 2>/dev/null)"
+  if [ -n "$envs" ]; then
+    for e in $envs; do
+      run "Deleting Lagoon environment $e" lagoon -l "$ctx" delete environment -p "$project" -e "$e" --force || warn "env $e delete issue"
+    done
+    sleep 5   # environment removal is async
+  fi
+  if lagoon -l "$ctx" list projects --output-json 2>/dev/null \
+       | jq -e --arg p "$project" '.data[]? | select(.projectname==$p or .name==$p)' >/dev/null 2>&1; then
+    run "Deleting Lagoon project $project" lagoon -l "$ctx" delete project -p "$project" --force \
+      || warn "Project delete failed (envs may still be removing) — re-run --teardown in a few minutes."
+  else
+    log "No Lagoon project '$project' on $ctx (already gone)"
+  fi
+
+  # 3. GitHub repo (needs delete_repo scope)
+  if gh repo view "$repo" >/dev/null 2>&1; then
+    if gh repo delete "$repo" --yes >>"$LOG_FILE" 2>&1; then
+      ok "Deleted GitHub repo $repo"
+    else
+      warn "Couldn't delete $repo — grant scope once: gh auth refresh -h github.com -s delete_repo  (or delete at https://github.com/$repo/settings)"
+    fi
+  else
+    log "No GitHub repo $repo (already gone)"
+  fi
+
+  # 4. Local directory
+  if [ -d "$dir" ]; then
+    if confirm "Remove local directory $dir?"; then rm -rf "$dir" && ok "Removed $dir"; fi
+  fi
+
+  echo
+  ok "Teardown complete for $project"
+  exit 0
+}
+
+# =============================================================================
 # MAIN
 # =============================================================================
 usage() {
-  sed -n '4,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '4,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 main() {
@@ -615,6 +696,10 @@ main() {
     case "$1" in
       --dry-run) DRY_RUN=true ;;
       --no-gum)  NO_GUM=1 ;;
+      --teardown)
+        DO_TEARDOWN=true
+        if [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then TEARDOWN_PROJECT="$2"; shift; fi
+        ;;
       -h|--help) usage; exit 0 ;;
       *) die "Unknown option: $1 (try --help)" ;;
     esac
@@ -624,6 +709,7 @@ main() {
   header "demogenetrix v2"
   dim "log: $LOG_FILE"
   preflight
+  if $DO_TEARDOWN; then run_teardown "$TEARDOWN_PROJECT"; fi
   run_wizard
   confirm_plan
 
