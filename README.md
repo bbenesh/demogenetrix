@@ -20,7 +20,7 @@ Local tools (all free / open source):
 |------|-----|---------|
 | `gh` | GitHub repo, deploy key, webhook | `brew install gh` then `gh auth login` |
 | `lagoon` | Lagoon project + deploy | `brew install uselagoon/lagoon/lagoon` |
-| `lagoon-sync` | Drupal DB/files sync down | `brew install uselagoon/lagoon-sync/lagoon-sync` |
+| `lagoon-sync` *(optional)* | Drupal **files** sync down (DB uses drush directly) | `brew install uselagoon/lagoon-sync/lagoon-sync` |
 | `git`, `docker`, `docker-compose`, `pygmy` | clone, build, run local | — |
 | `jq` | parse CLI JSON | `brew install jq` |
 | `gum` *(optional)* | prettier prompts | `brew install gum` |
@@ -57,8 +57,9 @@ it again and completed stages skip themselves.
 5. **Users** — add customer users to the `project-<name>` group.
 6. **Deploy** — trigger the first build and wait for the environment to be reachable.
 7. **Seed** *(Drupal)* — `drush si <profile>` once on `main` → establishes the canonical site UUID.
-8. **Local + sync down** *(Drupal)* — `pygmy up`, build, then `lagoon-sync` the DB + files down so
-   local mirrors prod. (Node: just brings local up — content lives in the repo, no DB.)
+8. **Local + sync down** *(Drupal)* — `pygmy up`, build, then pull the prod DB down and import it
+   locally so both sides share one site UUID (via `drush sql:dump` over `lagoon ssh` — lagoon-sync
+   v0.9.0 is broken for DB, so it's used best-effort for files only). (Node: just brings local up.)
 9. **Config workflow** *(Drupal, optional)* — `drush cex` the canonical config, swap `.lagoon.yml`
    to the Phase 2 template (enables `drush cim` + sync-from-main), commit, push, redeploy.
 10. **Receipt** — prints repo URL, dashboard URL, live URL, local URL, per-stage pass/fail, and a
@@ -68,7 +69,8 @@ it again and completed stages skip themselves.
 
 Two separate `drush si` runs produce two different site UUIDs, which breaks config management
 (`drush cim` rejects a mismatched UUID). So we install **once** on Lagoon `main`, then pull that
-DB down to local with `lagoon-sync`. Local and prod share a UUID, so the config-change demo — enable
+DB down to local (via `drush sql:dump` over the proven `lagoon ssh` path). Local and prod share a
+UUID, so the config-change demo — enable
 a module locally → `drush cex` → commit → push → Lagoon imports it — works end to end.
 
 ---

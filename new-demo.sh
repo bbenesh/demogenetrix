@@ -378,36 +378,58 @@ st_users() {
 }
 
 st_deploy() {
-  run "Triggering deploy of $PROD_ENV" \
-    lagoon -l "$LAGOON_CTX" deploy branch --force -p "$PROJECT" -b "$PROD_ENV" || return 1
+  # Capture the specific build name so we can poll IT (not guess by timestamp).
+  # --returndata prints "Result: <colour>lagoon-build-xxxx<colour>", so grep the
+  # bare build name out of the prefix + ANSI codes.
+  local build
+  build="$(lagoon -l "$LAGOON_CTX" deploy branch --force --returndata -p "$PROJECT" -b "$PROD_ENV" 2>>"$LOG_FILE" | grep -oE 'lagoon-build-[a-z0-9]+' | tail -1)"
+  if [ -z "$build" ]; then err "deploy trigger failed"; return 1; fi
+  log "Triggered build: $build"
+  # Drupal must wait for the build to actually finish before seeding (the cli
+  # service pod doesn't exist until the deploy completes).
   if [ "$USES_DB" = "yes" ]; then
-    wait_for_env_ready || warn "Deploy still building — seed/sync stages can be re-run once it's green"
+    wait_for_build "$build" || warn "Build not confirmed complete — seed/sync stages can be re-run once it's green"
   fi
   return 0
 }
 
-wait_for_env_ready() {
-  local i=0 max=80   # ~20 min at 15s intervals
-  printf '  waiting for %s to be reachable' "$PROD_ENV"
+wait_for_build() {
+  # Poll the named build until complete/failed. This is the real readiness
+  # signal — 'lagoon ssh -C true' returns 0 even when no cli pod exists.
+  local build="$1" i=0 max=100 status   # ~25 min at 15s intervals
+  printf '  waiting for %s to complete' "$build"
   while [ "$i" -lt "$max" ]; do
-    if lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C "true" >>"$LOG_FILE" 2>&1; then
-      printf ' ready\n'; return 0
-    fi
+    status="$(lagoon -l "$LAGOON_CTX" list deployments -p "$PROJECT" -e "$PROD_ENV" --output-json 2>/dev/null \
+      | jq -r --arg b "$build" '.data[]? | select(.name==$b) | .status' 2>/dev/null | tail -1)"
+    case "$status" in
+      complete)               printf ' complete\n'; return 0 ;;
+      failed|cancelled|error) printf ' %s\n' "$status"; return 1 ;;
+    esac
     printf '.'; sleep 15; i=$((i+1))
   done
   printf ' timeout\n'; return 1
 }
 
 st_seed() {
-  local bs
-  bs="$(lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C 'drush status --field=bootstrap' 2>/dev/null | tr -d '\r')"
-  if printf '%s' "$bs" | grep -qi "Successful"; then
+  if seed_bootstrapped; then
     log "Drupal already installed on $PROD_ENV — skipping site install (keeps the canonical UUID)"
     return 0
   fi
   run "Installing Drupal ($PROFILE) on $PROD_ENV — establishes the canonical site UUID" \
     lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C "drush si $PROFILE -y" || return 1
-  return 0
+  # Verify it actually installed — 'drush si' can print "unknown service cli"
+  # and still exit 0 if the env wasn't ready, which would silently no-op.
+  if seed_bootstrapped; then
+    return 0
+  else
+    err "seed ran but $PROD_ENV is not bootstrapped (env not ready?). Re-run once the build is complete."
+    return 1
+  fi
+}
+
+seed_bootstrapped() {
+  lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C 'drush status --field=bootstrap' 2>/dev/null \
+    | tr -d '\r' | grep -qi "Successful"
 }
 
 st_local_drupal() {
@@ -417,13 +439,38 @@ st_local_drupal() {
   fi
   ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" composer install ) >>"$LOG_FILE" 2>&1 \
     || warn "composer install reported issues (continuing)"
-  # Sync DB + files DOWN from prod so local shares prod's site UUID.
-  if ! ( cd "$PROJECT_DIR" && lagoon-sync sync mariadb -p "$PROJECT" -e "$PROD_ENV" -y ) >>"$LOG_FILE" 2>&1; then
-    err "lagoon-sync mariadb failed — is $PROD_ENV deployed + seeded? (see log)"; return 1
+
+  # --- DB: pull prod -> local so local shares prod's site UUID --------------
+  # NOTE: lagoon-sync v0.9.0 is broken here (rsync "empty remote host" + panics
+  # on --use-ssh-portal), so we dump over the proven `lagoon ssh` path instead.
+  # --no-tablespaces avoids the PROCESS-privilege error on the Lagoon DB user.
+  local dump; dump="$(mktemp -t dgdump).sql"
+  if ! lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" \
+        -C "drush sql:dump --extra-dump=--no-tablespaces" > "$dump" 2>>"$LOG_FILE"; then
+    rm -f "$dump"; err "remote DB dump failed (is $PROD_ENV deployed + seeded?)"; return 1
   fi
-  ( cd "$PROJECT_DIR" && lagoon-sync sync files -p "$PROJECT" -e "$PROD_ENV" -y ) >>"$LOG_FILE" 2>&1 \
-    || warn "lagoon-sync files failed (continuing — DB is the important part)"
+  if ! grep -q "CREATE TABLE" "$dump"; then
+    rm -f "$dump"; err "remote DB dump is empty — $PROD_ENV may not be seeded yet"; return 1
+  fi
+  if ! ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush sql-cli ) < "$dump" >>"$LOG_FILE" 2>&1; then
+    rm -f "$dump"; err "local DB import failed — see log"; return 1
+  fi
+  rm -f "$dump"
   ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush cr ) >>"$LOG_FILE" 2>&1 || true
+
+  # --- Files: best-effort (umami images). Don't fail the stage if it errors. -
+  ( cd "$PROJECT_DIR" && lagoon-sync sync files -p "$PROJECT" -e "$PROD_ENV" -y ) >>"$LOG_FILE" 2>&1 \
+    || warn "files sync skipped (lagoon-sync issue) — DB/UUID synced; some images may 404"
+
+  # --- Verify the whole point: local + prod share one UUID ------------------
+  local luid ruid
+  luid="$( ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush cget system.site uuid --format=string ) 2>/dev/null | tr -d '\r' | tail -1)"
+  ruid="$(lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C 'drush cget system.site uuid --format=string' 2>/dev/null | tr -d '\r' | tail -1)"
+  if [ -n "$luid" ] && [ "$luid" = "$ruid" ]; then
+    log "Local <-> prod site UUID match ($luid) — config management ready"
+  else
+    warn "Local/prod UUID differ (local='$luid' prod='$ruid') — config import may fail"
+  fi
   return 0
 }
 
