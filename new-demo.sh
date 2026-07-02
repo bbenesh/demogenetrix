@@ -1,420 +1,604 @@
-#!/bin/bash
-
-#//TODO - store token separately
-#//TODO - test local spin up with docker
-#//TODO - install composer req + db
-#//TODO - push local files + db up to remote lagoon
-#//TODO - pull all available repos from lagoon examples as options
-#//TODO - Add to amazeeio-sales group + Org (when Orgs are ready)
-#//TODO - Prompt for custom group
-#//TODO - edit output for better readibility and letting the user know what's happening
-#//TODO - add ending message to alert user that script is done
-#//TODO - fix webhook not adding pull request rights
-#//TODO - do site install either locally or on remote
-#//TODO - export config, commit and push up
-#//TODO - uncomment and update post rollout tasks
-
-# 1. Setup req's for script
-
-  # Make sure to replace YOUR_GITHUB_TOKEN with your actual GitHub token. 
-  # Also, ensure that the jq command-line JSON processor is installed on your system, 
-  # as it is used to parse the response from the GitHub API.
-  # brew install jq 
-
-  # the script expects the GITHUB_TOKEN environment variable to be set before running. 
-  # You can set the environment variable in your shell before executing the script:
-  #
-  # export GITHUB_TOKEN="your_actual_token_value"
-  # ./your_script.sh
-  #
-  # If you set the environment variable in your shell session using export GITHUB_TOKEN="your_actual_token_value", 
-  # it will only be available for the duration of that shell session. 
-  # Once you close the terminal or open a new session, the environment variable will no longer be set.
-  #
-  # To avoid having to set the environment variable every time you run the script or open a new session, you can consider adding the export statement to your shell profile configuration file. The exact file depends on the shell you are using:
-  #
-  # For Bash, you can add the export statement to your ~/.bashrc or ~/.bash_profile file.
-  # For Zsh, add it to your ~/.zshrc file.
-  # For Fish, add it to your ~/.config/fish/config.fish file.
-  # For example, if you're using Bash, you can add the following line to your ~/.bashrc or ~/.bash_profile:
-  #
-  # bash
-  # Copy code
-  # export GITHUB_TOKEN="your_actual_token_value"
-  #
-  # After saving the file, restart your terminal or run source ~/.bashrc (or source ~/.bash_profile depending on your setup), and the environment variable will be set automatically whenever you open a new shell session.
-  #
-  # Remember to replace "your_actual_token_value" with your GitHub token.
-
-
-# CONSTANTS
-
-  # GitHub organization and token
-  GITHUB_ORGANIZATION="amazeeio-demos"
-  WEBHOOK_URL="https://hooks.lagoon.amazeeio.cloud"
-  # Demo Creator Script Token
-  # GITHUB_TOKEN="$GITHUB_TOKEN"
-  
-# Prompt user for project name
-read -p "Enter a name for the project (this will also be the directory name of your local project): " project_name
-
-# //TODO make a function to detect remote origin url if we are not creating a new repo
-
-# 2. Clone repo to local
-
-  # Function to clone repository
-  clone_repository() {
-    local project_name="$1"
-    # Define Git repository URLs
-    local repos=(
-      "git@github.com:lagoon-examples/drupal-base" 
-      "git@github.com:lagoon-examples/drupal-solr.git"
-      "git@github.com:lagoon-examples/drupal9-full.git"
-      "git@github.com:amazeeio-demos/demo-node-simple.git"
-      "git@github.com:amazeeio-demos/demo-nextdrupal-drupal.git"
-      "git@github.com:amazeeio-demos/demo-nextdrupal-nextjs.git"
-      "git@github.com:lagoon-examples/wordpress-base.git"
-    ) 
-    local choice
-
-    # Display menu to choose a repository
-    echo "Select a Git repository to clone:"
-    for i in "${!repos[@]}"; do
-      echo "$i. ${repos[$i]}"
-    done
-
-    # Prompt user for repository choice
-    read -p "Enter the number corresponding to the repository: " choice
-
-    # Validate user input
-    if ! [[ $choice =~ ^[0-9]+$ ]] || (( choice < 0 || choice >= ${#repos[@]} )); then
-      echo "Invalid input. Please enter a valid number."
-      exit 1
-    fi
-
-    # Prompt user for directory name
-    # read -p "Enter a name for the directory: " dir_name
-
-    # Clone the chosen repository into the specified directory
-    git clone "${repos[$choice]}" "$project_name"
-
-    # Check if the clone was successful
-    if [ $? -eq 0 ]; then
-      echo "Repository cloned successfully into '$project_name' directory."
-    else
-      echo "Failed to clone repository. Please check the repository URL and try again."
-      exit 1
-    fi
-  }
-
-# 3. Rename files and replace references to old project name
-
-  # Function to rename files and replace reference to old project name
-  rename_files_and_replace_references() {
-    local project_name="$1"
-
-    # Echo the current working directory
-    echo "Current working directory: $(pwd)"
-    # Change directory to the one with the same name as project_name
-    cd "$project_name" || { echo "Failed to change directory."; exit 1; }
-    echo "New working directory: $(pwd)"
-
-
-    # Get the remote origin URL of the Git repository
-    local repo_url
-    repo_url=$(git config --get remote.origin.url)
-    
-    local search_string
-    local modified_string
-
-    # Extract the part of the repo string after the last /
-    #search_string=$(echo "${repos[$choice]}" | awk -F'/' '{print $NF}' | sed 's/\.git$//')
-    search_string=$(basename "$repo_url" | sed 's/\.git$//')
-
-    # Use grep to search for the string in all files and replace it
-    #grep -rli "$search_string" "$project_name" | xargs sed -i '' -e "s/$search_string/$project_name/g"
-    grep -rli "$search_string" | xargs sed -i '' -e "s/$search_string/$project_name/g"
-
-    # Remove spaces and dashes from the original string
-    modified_string=$(echo "$search_string" | tr -d '[:space:]' | tr -d '-')
-
-    # Use grep to search for the modified string in all files and replace it
-    #grep -rli "$modified_string" "$project_name" | xargs sed -i '' -e "s/$modified_string/$project_name/g"
-    grep -rli "$modified_string" | xargs sed -i '' -e "s/$modified_string/$project_name/g"
-
-    echo "Repo url: '$repo_url'"
-    echo "String '$search_string' and '$modified_string' replaced with '$project_name' in all files."
-  }
-
-# 4. Create a new repo, add local changes, and push up
-
-  # Function to create a new repo, add local changes, and push up
-  create_and_push_repo() {
-    local project_name="$1"
-    local create_repo_response
-    local repo_url
-    local current_dir
-    current_dir=$(basename "$(pwd)")
-
-    if [[ "$current_dir" != "$project_name" ]]; then
-        # Change into the newly cloned directory
-        cd "$project_name" || { echo "Failed to change directory."; exit 1; }
-    fi
-
-    # Create a new GitHub repository using the GitHub API
-    echo "Create a new GitHub repository using the GitHub AP"
-    # echo "curl -s -H Authorization: token $GITHUB_TOKEN" -d '{"name": "'"$project_name"'", "private": true}' "https://api.github.com/orgs/$GITHUB_ORGANIZATION/repos"
-    create_repo_response=$(curl -s -H "Authorization: token $GITHUB_TOKEN" -d '{"name": "'"$project_name"'", "private": true}' "https://api.github.com/orgs/$GITHUB_ORGANIZATION/repos")
-    echo $create_repo_response
-
-    # Extract the new repository URL
-    echo "Extract the new repository URL"
-    repo_url=$(echo "$create_repo_response" | jq -r '.ssh_url')
-    echo $repo_url
-
-    # Remove the old remote origin
-    git remote remove origin
-
-    # Add the new remote origin
-    git remote add origin "$repo_url"
-
-    # Add and commit local changes
-    git add .
-    git commit -m "Project init."
-
-    # Push everything to the main branch on the new repo
-    git push -u origin main
-
-    echo "Repository '$project_name' pushed to the new GitHub repository in the '$GITHUB_ORGANIZATION' organization."
-  }
-
-  # Function to retrieve remote origin URL if skipped create_and_push_repo step
-  # get_remote_origin_url() {
-  #     local project_name="$1"
-  #     local current_dir
-  #     current_dir=$(basename "$(pwd)")
-
-  #     if [[ "$current_dir" == "$project_name" ]]; then
-  #       repo_url=$(git config --get remote.origin.url)
-  #     else
-  #       cd "$project_name" || { echo "Failed to change directory."; exit 1; }
-  #       repo_url=$(git config --get remote.origin.url)
-  #       #cd ..
-  #     fi
-  # }
-
-# 5. Create Lagoon project
-
-  # Function to create Lagoon project
-  create_lagoon_project() {
-    local project_name="$1"
-    local current_dir
-    current_dir=$(basename "$(pwd)")
-
-      if [[ "$current_dir" == "$project_name" ]]; then
-        repo_url=$(git config --get remote.origin.url)
-      else
-        cd "$project_name" || { echo "Failed to change directory."; exit 1; }
-        repo_url=$(git config --get remote.origin.url)
-        #cd ..
-      fi
-    
-    echo 'Creating lagoon project "'$project_name'" -b "^(main|dev|feature.*)$" -g "'$repo_url'" -S 126 -m true -E main'
-    lagoon add project -p "$project_name" -b "^(main|dev|feature.*)$" -g "$repo_url" -S 126 -m true -E main
-  }
-
-# 6. Connect Lagoon project to Git repo
-  
-  # Deploy Key
-
-    # Function to add deploy key to the repository
-    add_deploy_key_to_repo() {
-      local project_name="$1"
-
-      # Run the 'lagoon get project-key' command and capture the output
-      project_key=$(lagoon get project-key -p "$project_name")
-
-      # Extract the public key from the output and remove the leading "PUBLICKEY "
-      public_key=$(echo "$project_key" | sed 's/PUBLICKEY //')
-
-      # Print the extracted public key for debugging
-      echo "Extracted public key: $public_key"
-
-      # Construct the JSON data
-      json_data=$(jq -n --arg title "Lagoon Deploy Key" --arg key "$public_key" --argjson read_only true '{"title": $title, "key": $key, "read_only": $read_only}')
-
-      # Add the deploy key to the new repository using the GitHub API
-      deploy_key_response=$(curl -s -H "Authorization: token $GITHUB_TOKEN" -H "Content-Type: application/json" -X POST -d "$json_data" "https://api.github.com/repos/$GITHUB_ORGANIZATION/$project_name/keys" | jq '.')
-
-      # Print the GitHub API response for debugging
-      echo "GitHub API response: $deploy_key_response"
-
-      echo "Deploy key added to the new repository in the '$GITHUB_ORGANIZATION' organization."
-    }
-
-  # Webhook
-
-    # Function to add webhook to the repository
-    add_webhook_to_repo() {
-      local project_name="$1"
-
-      # //TODO: Fix that it's only selecting the push event
-
-      # Construct the JSON data for the webhook
-      webhook_data=$(jq -n --arg url "$WEBHOOK_URL" '{"name": "web", "config": {"url": $url, "content_type": "json"}, "events": ["push", "pull_request"], "active": true}')
-
-      # Add a webhook to the new repository using the GitHub API
-      webhook_response=$(curl -s -H "Authorization: token $GITHUB_TOKEN" -H "Content-Type: application/json" -X POST -d "$webhook_data" "https://api.github.com/repos/$GITHUB_ORGANIZATION/$project_name/hooks" | jq '.')
-
-      # Print the GitHub API response for the webhook for debugging
-      echo "GitHub API response (Webhook): $webhook_response"
-
-      echo "Webhook added to the new repository in the '$GITHUB_ORGANIZATION' organization."
-    }
-
-  # Function to connect Lagoon project to Git repo
-  connect_lagoon_project_to_git() {
-    local project_name="$1"
-
-    # Deploy Key
-    add_deploy_key_to_repo "$project_name"
-
-    # Webhook
-    add_webhook_to_repo "$project_name"
-
-    # Trigger build
-    git commit -m "Trigger build." --allow-empty
-    git push origin main
-
-    # Add Lagoon project to group and/or Organization
-    # //TODO: split this out into a separate function
-    lagoon add project-group -p "$project_name" -N amazeeio-sales
-
-    # //TODO: - Figure out Organizations
-  }
-
-# 7. Add users to Lagoon + group
-
-  # //TODO: Handle custom groups
-
-  # Function to collect user email and name
-    collect_user_info() {
-      # Prompt user for email, first name, and last name
-      read -p "Enter your email address: " email
-      read -p "Enter your first name: " first_name
-      read -p "Enter your last name: " last_name
-    }
-
-  # Function to create Lagoon user and add to group
-  add_user_to_lagoon() {
-    local project_name="$1"
-
-    # Assuming you have a command that takes email, first name, and last name as arguments
-    echo "Running command with provided information:"
-    echo "Email: $email"
-    echo "First Name: $first_name"
-    echo "Last Name: $last_name"
-    echo "Group: project-$project_name" 
-    
-    # Create user... 
-    echo "Creating user.."
-    lagoon add user -E "$email" -F "$first_name" -L "$last_name"
-
-    # And add user to default project group
-    echo "Adding user to group project-n"$project_name"..."
-    lagoon add user-group -E "$email" -N project-$project_name -R owner
-  }
-
-  # Function to ask the user if they want to add another user
-  add_another_user() {
-    read -p "Do you want to add another user? (yes/no): " answer
-    if [ "$answer" = "yes" ]; then
-      return 0  # User wants to run again
-    else
-      return 1  # User does not want to run again
-    fi
-  }
-
-# Main script
-main() {
-
-  # Clone repo?
-  read -p "Do you want to clone a repo? (yes/no): " clone_repo
-  if [ "$clone_repo" = "yes" ]; then
-    clone_repository "$project_name"
+#!/usr/bin/env bash
+# shellcheck disable=SC2329  # stage/run fns are invoked indirectly via "$fn"
+# =============================================================================
+# demogenetrix v2  —  create a Lagoon demo sandbox, end to end
+# -----------------------------------------------------------------------------
+# What it does:
+#   clone base template -> rename -> create GitHub repo -> push ->
+#   create Lagoon project -> wire deploy key + webhook -> add users ->
+#   deploy -> (Drupal) seed canonical install + sync down to local +
+#   enable config workflow -> print a receipt.
+#
+# Design principles:
+#   * Local tools do the work: git, gh, lagoon, lagoon-sync, docker, pygmy.
+#   * gh replaces raw GitHub API calls (no tokens to paste/expire).
+#   * Every stage is idempotent — re-run to resume after any hiccup.
+#   * bash 3.2 compatible (macOS system bash).
+#
+# Usage:
+#   ./new-demo.sh                 interactive wizard, then build
+#   ./new-demo.sh --dry-run       show the plan without changing anything
+#   ./new-demo.sh --no-gum        force plain prompts (no gum)
+#   ./new-demo.sh --help
+# =============================================================================
+
+set -uo pipefail
+
+# --- Locate + source config --------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=config.sh
+if [ -f "$SCRIPT_DIR/config.sh" ]; then
+  . "$SCRIPT_DIR/config.sh"
+else
+  echo "FATAL: config.sh not found next to new-demo.sh" >&2
+  exit 1
+fi
+
+# --- Global state (init everything so set -u never bites) --------------------
+DRY_RUN=false
+NO_GUM="${NO_GUM:-0}"
+PROJECT=""
+STACK=""
+LAGOON_CTX="$DEFAULT_LAGOON"
+ORG="$DEFAULT_ORG"
+CLUSTER="$DEFAULT_CLUSTER"
+BRANCHES="$DEFAULT_BRANCHES"
+PROD_ENV="$DEFAULT_PROD_ENV"
+PULLREQUESTS="$DEFAULT_PULLREQUESTS"
+BASE_REPO=""
+GIT_URL=""
+GIT_URL_HTTPS=""
+USES_DB="no"
+CLI_SERVICE=""
+PROFILE="$DEFAULT_DRUPAL_PROFILE"
+DO_LOCAL="yes"
+DO_PHASE2="no"
+PROJECT_DIR=""
+USERS=()
+STAGE_NAMES=()
+STAGE_STATUS=()
+LIVE_ROUTE=""
+
+# --- Colors (only if stdout is a tty) ----------------------------------------
+if [ -t 1 ]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'
+else
+  C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GRN=""; C_YEL=""
+fi
+
+# --- Logging -----------------------------------------------------------------
+LOG_DIR="$SANDBOX_ROOT/.demogenetrix-logs"
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+LOG_FILE="$LOG_DIR/run-$(date +%Y%m%d-%H%M%S).log"
+if ! : >"$LOG_FILE" 2>/dev/null; then LOG_FILE="/tmp/demogenetrix-$(date +%s).log"; : >"$LOG_FILE"; fi
+
+hr()     { printf '%s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"; }
+header() { printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_RESET"; }
+log()    { printf '  %s\n' "$1"; printf '%s\n' "$1" >>"$LOG_FILE" 2>/dev/null || true; }
+dim()    { printf '  %s%s%s\n' "$C_DIM" "$1" "$C_RESET"; }
+ok()     { printf '  %s✓ %s%s\n' "$C_GRN" "$1" "$C_RESET"; }
+warn()   { printf '  %s! %s%s\n' "$C_YEL" "$1" "$C_RESET" >&2; printf 'WARN: %s\n' "$1" >>"$LOG_FILE" 2>/dev/null || true; }
+err()    { printf '  %s✗ %s%s\n' "$C_RED" "$1" "$C_RESET" >&2; printf 'ERR:  %s\n' "$1" >>"$LOG_FILE" 2>/dev/null || true; }
+die()    { err "$1"; exit 1; }
+
+# --- Command runner: logs, honors --dry-run, reports failures ----------------
+run() {
+  # run "Human description" cmd args...
+  local desc="$1"; shift
+  dim "→ $desc"
+  printf '$ %s\n' "$*" >>"$LOG_FILE" 2>/dev/null || true
+  if $DRY_RUN; then printf '    %s[dry-run] skipped%s\n' "$C_YEL" "$C_RESET"; return 0; fi
+  if "$@" >>"$LOG_FILE" 2>&1; then
+    return 0
   else
-    echo "Skipping repo clone"
+    local rc=$?
+    err "$desc — failed (rc=$rc). Tail of log:"
+    tail -n 6 "$LOG_FILE" | sed 's/^/      /' >&2
+    return "$rc"
+  fi
+}
+
+# --- Interactive helpers (gum if present, else plain; prompts -> stderr) ------
+have_gum() { [ "$NO_GUM" != "1" ] && command -v gum >/dev/null 2>&1; }
+
+ask() { # ask "Prompt:" "default"  -> value on stdout
+  local p="$1" d="${2:-}"
+  if have_gum; then
+    gum input --prompt "$p " --value "$d"
+  else
+    if [ -n "$d" ]; then printf '%s [%s] ' "$p" "$d" >&2; else printf '%s ' "$p" >&2; fi
+    local v; read -r v || true
+    printf '%s' "${v:-$d}"
+  fi
+}
+
+choose() { # choose "Prompt:" opt1 opt2 ...  -> chosen on stdout
+  local p="$1"; shift
+  if have_gum; then
+    printf '%s\n' "$@" | gum choose --header "$p"
+    return
+  fi
+  local i=1 opt
+  for opt in "$@"; do printf '  %d) %s\n' "$i" "$opt" >&2; i=$((i+1)); done
+  printf '%s ' "$p" >&2
+  local ans; read -r ans || true
+  if printf '%s' "$ans" | grep -qE '^[0-9]+$' && [ "$ans" -ge 1 ] && [ "$ans" -le "$#" ]; then
+    printf '%s' "${@:$ans:1}"
+  else
+    printf '%s' "$ans"
+  fi
+}
+
+confirm() { # confirm "Prompt?"  -> exit status
+  local p="$1"
+  if have_gum; then
+    gum confirm "$p"
+  else
+    printf '%s [y/N] ' "$p" >&2
+    local a; read -r a || true
+    case "$a" in [Yy]*) return 0 ;; *) return 1 ;; esac
+  fi
+}
+
+slugify() { # kebab-case a string
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' '-' \
+    | sed -e 's/--*/-/g' -e 's/^-//' -e 's/-$//'
+}
+
+# --- Stage tracking ----------------------------------------------------------
+record() { STAGE_NAMES+=("$1"); STAGE_STATUS+=("$2"); }
+
+stage() { # stage "Name" fn   (add "|| finish" at call site for critical stages)
+  local name="$1" fn="$2"
+  hr
+  if $DRY_RUN; then
+    printf '%s▸ %s%s  %s[dry-run — would execute]%s\n' "$C_BOLD" "$name" "$C_RESET" "$C_YEL" "$C_RESET"
+    record "$name" "dry"; return 0
+  fi
+  printf '%s▸ %s%s\n' "$C_BOLD" "$name" "$C_RESET"
+  if "$fn"; then
+    record "$name" "ok"; ok "$name"; return 0
+  else
+    record "$name" "fail"; err "$name"
+    return 1
+  fi
+}
+
+# =============================================================================
+# PREFLIGHT
+# =============================================================================
+preflight() {
+  header "Preflight"
+  local miss=0 c
+  for c in git gh lagoon docker; do
+    if command -v "$c" >/dev/null 2>&1; then dim "$c ✓"; else err "missing required tool: $c"; miss=1; fi
+  done
+  command -v docker-compose >/dev/null 2>&1 || warn "docker-compose not found (needed for local build)"
+  command -v lagoon-sync   >/dev/null 2>&1 || warn "lagoon-sync not found (needed for Drupal sync-down)"
+  command -v pygmy         >/dev/null 2>&1 || warn "pygmy not found (needed for local routing)"
+  if have_gum; then dim "gum ✓ (pretty prompts)"; else dim "gum not in use (plain prompts)"; fi
+  [ "$miss" -eq 0 ] || die "Install the missing tools and re-run."
+  if gh auth status >/dev/null 2>&1; then dim "gh authenticated ✓"; else die "gh not authenticated — run: gh auth login"; fi
+  if docker info >/dev/null 2>&1; then dim "docker daemon ✓"; else warn "docker daemon not running — start Docker Desktop before a local build"; fi
+}
+
+# =============================================================================
+# WIZARD
+# =============================================================================
+run_wizard() {
+  header "New Lagoon demo sandbox — tell me about it"
+
+  local client
+  client="$(slugify "$(ask 'Client / demo name (e.g. acme):' '')")"
+  [ -n "$client" ] || die "A client/demo name is required."
+
+  # shellcheck disable=SC2086  # intentional: split stack list into separate menu options
+  STACK="$(choose 'Which stack?' $SUPPORTED_STACKS)"
+  [ -n "$STACK" ] || die "A stack is required."
+  BASE_REPO="$(stack_base_repo "$STACK")"
+  USES_DB="$(stack_uses_db "$STACK")"
+  CLI_SERVICE="$(stack_cli_service "$STACK")"
+  [ -n "$BASE_REPO" ] || die "No base repo configured for stack '$STACK' (edit config.sh)."
+
+  PROJECT="$(slugify "$(ask 'Project name:' "demo-${client}-${STACK}")")"
+  PROJECT_DIR="$SANDBOX_ROOT/$PROJECT"
+  GIT_URL="git@github.com:${GITHUB_ORG}/${PROJECT}.git"
+  GIT_URL_HTTPS="https://github.com/${GITHUB_ORG}/${PROJECT}"
+
+  local ctxs
+  # strip "(default)"/"(current)" decorations the CLI adds to context names
+  ctxs="$(lagoon config list --output-json 2>/dev/null | jq -r '.data[]?.name' 2>/dev/null | sed -e 's/([^)]*)//g' -e 's/[[:space:]]*$//')"
+  [ -n "$ctxs" ] || ctxs="amazeeio test6"
+  # shellcheck disable=SC2086  # intentional: split context list into separate menu options
+  LAGOON_CTX="$(choose 'Lagoon instance:' $ctxs)"
+  [ -n "$LAGOON_CTX" ] || LAGOON_CTX="$DEFAULT_LAGOON"
+
+  ORG="$(ask 'Organization:' "$DEFAULT_ORG")"
+  CLUSTER="$(ask 'Deploy target id (126=us2, 175=jp1):' "$DEFAULT_CLUSTER")"
+  BASE_REPO="$(ask 'Base template repo:' "$BASE_REPO")"
+
+  if [ "$USES_DB" = "yes" ]; then
+    PROFILE="$(ask 'Drupal install profile:' "$DEFAULT_DRUPAL_PROFILE")"
   fi
 
-  # Rename files?
-  read -p "Do you want to rename the project files and replace references to the old project name? (yes/no): " rename_files
-  if [ "$rename_files" = "yes" ]; then
-    rename_files_and_replace_references "$project_name"
-  else
-    echo "Skipping renaming"
+  if confirm 'Build the local site now?'; then DO_LOCAL="yes"; else DO_LOCAL="no"; fi
+
+  DO_PHASE2="no"
+  if [ "$USES_DB" = "yes" ] && [ "$DO_LOCAL" = "yes" ]; then
+    if confirm 'Enable Drupal config workflow (drush cex/cim + sync-from-main)?'; then DO_PHASE2="yes"; fi
   fi
 
-  # Create new repo, push up local changes
-  read -p "Do you want to create a new repo and push up your local changes? (yes/no): " new_repo
-  if [ "$new_repo" = "yes" ]; then
-    create_and_push_repo "$project_name"
-  else
-    echo "Skipping new repo + push"
-    #get_remote_origin_url "$project_name"
-  fi
-
-  # Create Lagoon project?
-  read -p "Do you want to create a new Lagoon project? (yes/no): " lagoon_project
-  if [ "$lagoon_project" = "yes" ]; then
-    create_lagoon_project "$project_name"
-  else
-    echo "Skipping create lagoon project"
-  fi
-
-  # Connect Lagoon to github?
-  read -p "Do you want to connect Lagoon to github? (yes/no): " connect_lagoon
-  if [ "$connect_lagoon" = "yes" ]; then
-    connect_lagoon_project_to_git "$project_name"
-  else
-    echo "Skipping connect lagoon project to git"
-  fi
-
-  # Add user(s)?
-  # //TODO: Refactor to ask if you want to add a new user, or add existing user to group
-  read -p "Do you want to add a user? (yes/no): " add_user
-  if [ "$add_user" = "yes" ]; then
+  USERS=()
+  if confirm 'Add customer user(s) to the project?'; then
     while true; do
-      # Collect user information
-      collect_user_info
-
-      # Run a command using collected user information
-      add_user_to_lagoon "$project_name"
-
-      # Ask if the user wants to add another user
-      add_another_user
-      if [ $? -eq 0 ]; then
-        echo "Adding another user..."
-      else
-        echo "Moving on..."
-        break
-      fi
+      local e f l r
+      e="$(ask '  user email (blank to stop):' '')"
+      [ -n "$e" ] || break
+      f="$(ask '  first name:' '')"
+      l="$(ask '  last name:' '')"
+      r="$(ask '  role (owner/maintainer/developer/reporter/guest):' 'owner')"
+      USERS+=("${e}|${f}|${l}|${r}")
+      confirm '  add another user?' || break
     done
+  fi
+}
+
+confirm_plan() {
+  header "Review"
+  printf '  %-18s %s\n' "Project:"     "$PROJECT"
+  printf '  %-18s %s\n' "Stack:"       "$STACK"
+  printf '  %-18s %s\n' "Base repo:"   "$BASE_REPO"
+  printf '  %-18s %s\n' "Local dir:"   "$PROJECT_DIR"
+  printf '  %-18s %s\n' "GitHub repo:" "$GITHUB_ORG/$PROJECT"
+  printf '  %-18s %s\n' "Lagoon:"      "$LAGOON_CTX"
+  printf '  %-18s %s\n' "Organization:" "$ORG"
+  printf '  %-18s %s (%s)\n' "Deploy target:" "$CLUSTER" "$(cluster_name "$CLUSTER")"
+  printf '  %-18s %s\n' "Branches:"    "$BRANCHES"
+  printf '  %-18s %s\n' "Prod env:"    "$PROD_ENV"
+  [ "$USES_DB" = "yes" ] && printf '  %-18s %s\n' "Seed profile:" "$PROFILE"
+  printf '  %-18s %s\n' "Build local:" "$DO_LOCAL"
+  [ "$USES_DB" = "yes" ] && printf '  %-18s %s\n' "Config workflow:" "$DO_PHASE2"
+  if [ "${#USERS[@]}" -gt 0 ]; then
+    printf '  %-18s %s\n' "Users:" "${#USERS[@]}"
+    local u; for u in ${USERS[@]+"${USERS[@]}"}; do printf '      - %s\n' "$u"; done
+  fi
+  $DRY_RUN && printf '\n  %s[DRY RUN — nothing will be changed]%s\n' "$C_YEL" "$C_RESET"
+  echo
+  confirm "Proceed?" || die "Aborted by user."
+}
+
+# =============================================================================
+# STAGES
+# =============================================================================
+
+st_scaffold() {
+  if [ -d "$PROJECT_DIR/.git" ]; then
+    log "Local repo already exists at $PROJECT_DIR — skipping clone"
   else
-    echo "Skipping user addition."
+    run "Cloning $BASE_REPO" git clone "$BASE_REPO" "$PROJECT_DIR" || return 1
+  fi
+  local search nodash files count
+  search="$(basename "$BASE_REPO" .git)"
+  nodash="$(printf '%s' "$search" | tr -d '[:space:]-')"
+  files="$(cd "$PROJECT_DIR" && grep -rlI -e "$search" -e "$nodash" . \
+            --exclude-dir=.git --exclude-dir=vendor --exclude-dir=node_modules 2>/dev/null || true)"
+  if [ -n "$files" ]; then
+    ( cd "$PROJECT_DIR" && printf '%s\n' "$files" | while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        LC_ALL=C sed -i '' -e "s/${search}/${PROJECT}/g" -e "s/${nodash}/${PROJECT}/g" "$f" 2>/dev/null || true
+      done )
+    count="$(printf '%s\n' "$files" | grep -c .)"
+    log "Renamed '$search' / '$nodash' → '$PROJECT' across $count file(s)"
+  else
+    log "No base-name references to rename (already done, or none present)"
+  fi
+  return 0
+}
+
+st_github() {
+  local repo="$GITHUB_ORG/$PROJECT"
+  # ensure at least one commit
+  if ! ( cd "$PROJECT_DIR" && git rev-parse HEAD >/dev/null 2>&1 ); then
+    ( cd "$PROJECT_DIR" && git add -A && git commit -m "Project init (demogenetrix)" ) >>"$LOG_FILE" 2>&1 \
+      || { err "initial commit failed"; return 1; }
+  fi
+  # point origin at the new repo
+  ( cd "$PROJECT_DIR" && git remote remove origin >/dev/null 2>&1 || true )
+  if gh repo view "$repo" >/dev/null 2>&1; then
+    log "GitHub repo $repo already exists — reusing"
+    ( cd "$PROJECT_DIR" && git remote add origin "$GIT_URL" >/dev/null 2>&1 || true )
+  else
+    run "Creating private repo $repo" \
+      gh repo create "$repo" --private --source "$PROJECT_DIR" --remote origin \
+        --description "Lagoon demo sandbox ($STACK) — created by demogenetrix" || return 1
+  fi
+  ( cd "$PROJECT_DIR" && git branch -M main ) >>"$LOG_FILE" 2>&1 || true
+  run "Pushing main to $repo" git -C "$PROJECT_DIR" push -u origin main || return 1
+  return 0
+}
+
+st_lagoon_project() {
+  if lagoon -l "$LAGOON_CTX" list projects --output-json 2>/dev/null \
+       | jq -e --arg p "$PROJECT" '.data[]? | select(.projectname==$p or .name==$p)' >/dev/null 2>&1; then
+    log "Lagoon project $PROJECT already exists on $LAGOON_CTX — skipping create"
+    return 0
+  fi
+  run "Creating Lagoon project $PROJECT (org $ORG, cluster $CLUSTER)" \
+    lagoon -l "$LAGOON_CTX" add project --force \
+      -p "$PROJECT" -O "$ORG" \
+      -b "$BRANCHES" -g "$GIT_URL" -S "$CLUSTER" \
+      -m "$PULLREQUESTS" -E "$PROD_ENV" --owner || return 1
+  return 0
+}
+
+st_wire() {
+  # ---- Deploy key ----
+  local raw key blob
+  raw="$(lagoon -l "$LAGOON_CTX" get project-key -p "$PROJECT" 2>/dev/null | tr -d '\r')"
+  key="$(printf '%s' "$raw" | grep -oE 'ssh-[a-z0-9-]+[[:space:]]+[A-Za-z0-9+/=]+' | head -1)"
+  if [ -z "$key" ]; then err "could not read deploy key from lagoon"; return 1; fi
+  blob="$(printf '%s' "$key" | awk '{print $2}')"
+  if gh api "repos/$GITHUB_ORG/$PROJECT/keys" --jq '.[].key' 2>/dev/null | grep -qF "$blob"; then
+    log "Deploy key already present — skipping"
+  else
+    local kf; kf="$(mktemp)"; printf '%s\n' "$key" >"$kf"
+    if run "Adding Lagoon deploy key" gh repo deploy-key add "$kf" -R "$GITHUB_ORG/$PROJECT" -t "Lagoon Deploy Key"; then
+      rm -f "$kf"
+    else
+      rm -f "$kf"; return 1
+    fi
+  fi
+  # ---- Webhook ----
+  if gh api "repos/$GITHUB_ORG/$PROJECT/hooks" --jq '.[].config.url' 2>/dev/null | grep -qF "$WEBHOOK_URL"; then
+    log "Webhook already present — skipping"
+  else
+    run "Adding Lagoon webhook (push + pull_request)" \
+      gh api "repos/$GITHUB_ORG/$PROJECT/hooks" \
+        -f "name=web" -F "active=true" \
+        -f "events[]=push" -f "events[]=pull_request" \
+        -f "config[url]=$WEBHOOK_URL" -f "config[content_type]=json" || return 1
+  fi
+  return 0
+}
+
+st_users() {
+  if [ "${#USERS[@]}" -eq 0 ]; then log "No users to add"; return 0; fi
+  local u email first last role rest rc=0
+  for u in ${USERS[@]+"${USERS[@]}"}; do
+    email="${u%%|*}"; rest="${u#*|}"
+    first="${rest%%|*}"; rest="${rest#*|}"
+    last="${rest%%|*}"; role="${rest##*|}"
+    # create the user (harmless if they already exist)
+    lagoon -l "$LAGOON_CTX" add user --force -E "$email" -F "$first" -L "$last" >>"$LOG_FILE" 2>&1 || true
+    if run "Adding $email to group project-$PROJECT as $role" \
+        lagoon -l "$LAGOON_CTX" add user-group --force -E "$email" -N "project-$PROJECT" -R "$role"; then :; else rc=1; fi
+  done
+  return "$rc"
+}
+
+st_deploy() {
+  run "Triggering deploy of $PROD_ENV" \
+    lagoon -l "$LAGOON_CTX" deploy branch --force -p "$PROJECT" -b "$PROD_ENV" || return 1
+  if [ "$USES_DB" = "yes" ]; then
+    wait_for_env_ready || warn "Deploy still building — seed/sync stages can be re-run once it's green"
+  fi
+  return 0
+}
+
+wait_for_env_ready() {
+  local i=0 max=80   # ~20 min at 15s intervals
+  printf '  waiting for %s to be reachable' "$PROD_ENV"
+  while [ "$i" -lt "$max" ]; do
+    if lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C "true" >>"$LOG_FILE" 2>&1; then
+      printf ' ready\n'; return 0
+    fi
+    printf '.'; sleep 15; i=$((i+1))
+  done
+  printf ' timeout\n'; return 1
+}
+
+st_seed() {
+  local bs
+  bs="$(lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C 'drush status --field=bootstrap' 2>/dev/null | tr -d '\r')"
+  if printf '%s' "$bs" | grep -qi "Successful"; then
+    log "Drupal already installed on $PROD_ENV — skipping site install (keeps the canonical UUID)"
+    return 0
+  fi
+  run "Installing Drupal ($PROFILE) on $PROD_ENV — establishes the canonical site UUID" \
+    lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" -C "drush si $PROFILE -y" || return 1
+  return 0
+}
+
+st_local_drupal() {
+  run "pygmy up" pygmy up || true
+  if ! ( cd "$PROJECT_DIR" && docker-compose up -d --build ) >>"$LOG_FILE" 2>&1; then
+    err "docker-compose up failed — see log"; return 1
+  fi
+  ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" composer install ) >>"$LOG_FILE" 2>&1 \
+    || warn "composer install reported issues (continuing)"
+  # Sync DB + files DOWN from prod so local shares prod's site UUID.
+  if ! ( cd "$PROJECT_DIR" && lagoon-sync sync mariadb -p "$PROJECT" -e "$PROD_ENV" -y ) >>"$LOG_FILE" 2>&1; then
+    err "lagoon-sync mariadb failed — is $PROD_ENV deployed + seeded? (see log)"; return 1
+  fi
+  ( cd "$PROJECT_DIR" && lagoon-sync sync files -p "$PROJECT" -e "$PROD_ENV" -y ) >>"$LOG_FILE" 2>&1 \
+    || warn "lagoon-sync files failed (continuing — DB is the important part)"
+  ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush cr ) >>"$LOG_FILE" 2>&1 || true
+  return 0
+}
+
+st_local_node() {
+  run "pygmy up" pygmy up || true
+  if ! ( cd "$PROJECT_DIR" && docker-compose up -d --build ) >>"$LOG_FILE" 2>&1; then
+    err "docker-compose up failed — see log"; return 1
+  fi
+  return 0
+}
+
+st_phase2() {
+  # Export the canonical config locally (carries the site UUID from prod's install).
+  if ! ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush cex -y ) >>"$LOG_FILE" 2>&1; then
+    err "drush cex failed — local site must be up + synced first"; return 1
+  fi
+  # Swap in the Phase 2 .lagoon.yml (enables cim + sync-from-main).
+  phase2_lagoon_yml "$PROJECT" > "$PROJECT_DIR/.lagoon.yml" || { err "could not write .lagoon.yml"; return 1; }
+  if ( cd "$PROJECT_DIR" && git add -A && git commit -m "Enable config management + sync-from-main (demo workflow)" ) >>"$LOG_FILE" 2>&1; then
+    run "Pushing Phase 2 (config workflow) to main" git -C "$PROJECT_DIR" push origin main || return 1
+    run "Redeploy with config import enabled" \
+      lagoon -l "$LAGOON_CTX" deploy branch --force -p "$PROJECT" -b "$PROD_ENV" || warn "redeploy trigger failed (push webhook may cover it)"
+  else
+    log "Nothing new to commit for Phase 2 (already enabled?)"
+  fi
+  return 0
+}
+
+# =============================================================================
+# RECEIPT
+# =============================================================================
+lookup_route() {
+  $DRY_RUN && { LIVE_ROUTE=""; return; }
+  LIVE_ROUTE="$(lagoon -l "$LAGOON_CTX" get environment -p "$PROJECT" -e "$PROD_ENV" --output-json 2>/dev/null \
+    | jq -r '.data[0].route // empty' 2>/dev/null)"
+}
+
+dashboard_url() {
+  case "$LAGOON_CTX" in
+    amazeeio) printf 'https://dashboard.amazeeio.cloud/projects/%s/%s-%s/deployments' "$PROJECT" "$PROJECT" "$PROD_ENV" ;;
+    *)        printf '(open the %s Lagoon UI and find project %s)' "$LAGOON_CTX" "$PROJECT" ;;
+  esac
+}
+
+local_url() { printf 'http://%s.docker.amazee.io' "$PROJECT"; }
+
+demo_cheatsheet() {
+  if [ "$STACK" = "drupal" ]; then
+    cat <<TXT
+  Demo the deploy cascade (config workflow):
+    1. Local: enable a module        docker-compose exec cli drush en <module> -y
+    2. Export config                 docker-compose exec cli drush cex -y
+    3. Commit + push                 git add . && git commit -m "enable <module>" && git push
+    4. Watch Lagoon auto-deploy and run drush cim (config imports on prod)
+TXT
+  else
+    cat <<TXT
+  Demo the deploy cascade:
+    1. Local: edit a file            (e.g. figlet -f defleppard "hello" > src/words.txt)
+    2. Commit + push                 git add . && git commit -m "update" && git push
+    3. Watch Lagoon auto-deploy the change
+TXT
+  fi
+}
+
+write_receipt_file() {
+  [ -d "$PROJECT_DIR" ] || return 0
+  $DRY_RUN && return 0
+  local f="$PROJECT_DIR/SANDBOX-INFO.md" i
+  {
+    printf '# Sandbox: %s\n\n' "$PROJECT"
+    printf '_Created %s by demogenetrix._\n\n' "$(date '+%Y-%m-%d %H:%M')"
+    printf '| Field | Value |\n|---|---|\n'
+    printf '| Stack | %s |\n' "$STACK"
+    printf '| Lagoon | %s |\n' "$LAGOON_CTX"
+    printf '| Organization | %s |\n' "$ORG"
+    printf '| Deploy target | %s (%s) |\n' "$CLUSTER" "$(cluster_name "$CLUSTER")"
+    printf '| GitHub repo | %s |\n' "$GIT_URL_HTTPS"
+    printf '| Lagoon dashboard | %s |\n' "$(dashboard_url)"
+    [ -n "$LIVE_ROUTE" ] && printf '| Live URL | %s |\n' "$LIVE_ROUTE"
+    printf '| Local URL | %s |\n' "$(local_url)"
+    printf '\n## Stages\n\n'
+    i=0
+    while [ "$i" -lt "${#STAGE_NAMES[@]}" ]; do
+      printf -- '- %s: %s\n' "${STAGE_NAMES[$i]}" "${STAGE_STATUS[$i]}"; i=$((i+1))
+    done
+    if [ "${#USERS[@]}" -gt 0 ]; then
+      printf '\n## Users\n\n'
+      local u; for u in ${USERS[@]+"${USERS[@]}"}; do printf -- '- %s\n' "$u"; done
+    fi
+    printf '\n## Run the demo\n\n'
+    demo_cheatsheet
+    printf '\n_Full log: %s_\n' "$LOG_FILE"
+  } > "$f" 2>/dev/null || true
+  log "Wrote $f"
+}
+
+finish() {
+  lookup_route
+  write_receipt_file
+  header "═══ Sandbox receipt ═══"
+  local i any_fail=0
+  i=0
+  while [ "$i" -lt "${#STAGE_NAMES[@]}" ]; do
+    case "${STAGE_STATUS[$i]}" in
+      ok)   printf '  %s✓%s %s\n' "$C_GRN" "$C_RESET" "${STAGE_NAMES[$i]}" ;;
+      fail) printf '  %s✗%s %s\n' "$C_RED" "$C_RESET" "${STAGE_NAMES[$i]}"; any_fail=1 ;;
+      dry)  printf '  %s•%s %s (dry-run)\n' "$C_YEL" "$C_RESET" "${STAGE_NAMES[$i]}" ;;
+      *)    printf '  - %s (%s)\n' "${STAGE_NAMES[$i]}" "${STAGE_STATUS[$i]}" ;;
+    esac
+    i=$((i+1))
+  done
+  echo
+  printf '  %sProject%s      %s\n' "$C_BOLD" "$C_RESET" "$PROJECT"
+  printf '  %sGitHub%s       %s\n' "$C_BOLD" "$C_RESET" "$GIT_URL_HTTPS"
+  printf '  %sDashboard%s    %s\n' "$C_BOLD" "$C_RESET" "$(dashboard_url)"
+  [ -n "$LIVE_ROUTE" ] && printf '  %sLive URL%s     %s\n' "$C_BOLD" "$C_RESET" "$LIVE_ROUTE"
+  [ "$DO_LOCAL" = "yes" ] && printf '  %sLocal URL%s    %s\n' "$C_BOLD" "$C_RESET" "$(local_url)"
+  printf '  %sLog%s          %s\n' "$C_BOLD" "$C_RESET" "$LOG_FILE"
+  echo
+  demo_cheatsheet
+  echo
+  if $DRY_RUN; then
+    dim "Dry run complete — nothing was changed."
+  elif [ "$any_fail" -eq 1 ]; then
+    warn "Finished with some failures. Fix the cause and re-run — completed stages will skip."
+  else
+    ok "Done. Local + Lagoon sandbox ready."
+  fi
+  exit "$any_fail"
+}
+
+# =============================================================================
+# MAIN
+# =============================================================================
+usage() {
+  sed -n '4,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+main() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) DRY_RUN=true ;;
+      --no-gum)  NO_GUM=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown option: $1 (try --help)" ;;
+    esac
+    shift
+  done
+
+  header "demogenetrix v2"
+  dim "log: $LOG_FILE"
+  preflight
+  run_wizard
+  confirm_plan
+
+  # --- Build pipeline (each stage idempotent; criticals abort to receipt) ---
+  stage "Scaffold local project"    st_scaffold        || finish
+  stage "Create GitHub repo & push" st_github          || finish
+  stage "Create Lagoon project"     st_lagoon_project  || finish
+  stage "Wire repo <-> Lagoon"      st_wire            || finish
+  stage "Add users"                 st_users
+  stage "Trigger first deploy"      st_deploy          || finish
+
+  if [ "$USES_DB" = "yes" ]; then
+    stage "Seed canonical install"  st_seed
+    if [ "$DO_LOCAL" = "yes" ]; then
+      stage "Local up + sync down"  st_local_drupal
+      [ "$DO_PHASE2" = "yes" ] && stage "Enable config workflow" st_phase2
+    fi
+  else
+    [ "$DO_LOCAL" = "yes" ] && stage "Local up" st_local_node
   fi
 
-  #//TODO - turn this into functions
-  echo "Now run:"
-  echo "pygmy up"
-  echo "docker build"
-  echo "docker-compose up -d"
-  echo "docker-compose exec cli composer install"
-  echo "docker-compose exec cli drush si demo_umami -y"
-  echo "docker-compose exec cli drush la"
-  echo "docker-compose exec cli drush sql-sync @self @lagoon.[project]-[env]"
-  echo "docker-compose exec cli drush rsync @self:%files @lagoon.[project]-[env]:%files"
+  finish
+}
 
-  }
-
-# Execute the main function
-main
+main "$@"
