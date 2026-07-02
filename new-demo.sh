@@ -646,17 +646,16 @@ run_teardown() {
     run "Stopping local containers" bash -c "cd '$dir' && docker-compose down -v" || true
   fi
 
-  # 2. Lagoon: delete every environment, then the project
-  local envs e
-  envs="$(lagoon -l "$ctx" list environments -p "$project" --output-json 2>/dev/null | jq -r '.data[]?.name' 2>/dev/null)"
-  if [ -n "$envs" ]; then
-    for e in $envs; do
-      run "Deleting Lagoon environment $e" lagoon -l "$ctx" delete environment -p "$project" -e "$e" --force || warn "env $e delete issue"
-    done
-    sleep 5   # environment removal is async
-  fi
+  # 2. Lagoon: if the project exists, delete its environments then the project
   if lagoon -l "$ctx" list projects --output-json 2>/dev/null \
        | jq -e --arg p "$project" '.data[]? | select(.projectname==$p or .name==$p)' >/dev/null 2>&1; then
+    local envs e
+    envs="$(lagoon -l "$ctx" list environments -p "$project" --output-json 2>/dev/null | jq -r '.data[]?.name // empty' 2>/dev/null)"
+    for e in $envs; do
+      [ -n "$e" ] && [ "$e" != "null" ] || continue
+      run "Deleting Lagoon environment $e" lagoon -l "$ctx" delete environment -p "$project" -e "$e" --force || warn "env $e delete issue"
+    done
+    [ -n "$envs" ] && sleep 5   # environment removal is async
     run "Deleting Lagoon project $project" lagoon -l "$ctx" delete project -p "$project" --force \
       || warn "Project delete failed (envs may still be removing) — re-run --teardown in a few minutes."
   else
