@@ -440,8 +440,18 @@ st_local_drupal() {
   if ! ( cd "$PROJECT_DIR" && docker-compose up -d --build ) >>"$LOG_FILE" 2>&1; then
     err "docker-compose up failed — see log"; return 1
   fi
-  ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" composer install ) >>"$LOG_FILE" 2>&1 \
-    || warn "composer install reported issues (continuing)"
+  # composer install occasionally fails transiently (a package fails to extract,
+  # leaving vendor/autoload.php unbuilt -> every later drush call dies cryptically).
+  # Retry a few times, then verify the autoloader before we depend on drush.
+  local attempt
+  for attempt in 1 2 3; do
+    ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" composer install --no-interaction ) >>"$LOG_FILE" 2>&1 && break
+    warn "composer install attempt $attempt failed — retrying"
+  done
+  if ! ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" test -f /app/vendor/autoload.php ) >>"$LOG_FILE" 2>&1; then
+    err "composer install did not build vendor/autoload.php (drush can't run). Re-run this command to retry."
+    return 1
+  fi
 
   # --- DB: pull prod -> local so local shares prod's site UUID --------------
   # NOTE: lagoon-sync v0.9.0 is broken here (rsync "empty remote host" + panics
