@@ -472,13 +472,15 @@ st_local_drupal() {
   ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush cr ) >>"$LOG_FILE" 2>&1 || true
 
   # --- Files: pull umami images via tar over lagoon ssh (base64 = binary-safe).
-  #     Best-effort; never fails the stage. Avoids broken lagoon-sync entirely.
-  local fdst="$PROJECT_DIR/web/sites/default/files"
-  mkdir -p "$fdst" 2>/dev/null || true
+  #     IMPORTANT: extract INTO the cli container. Lagoon mounts the files dir as
+  #     a named volume, so anything written to the host path is NOT seen by the
+  #     running site (images 404). Best-effort; never fails the stage.
   if lagoon -l "$LAGOON_CTX" ssh -p "$PROJECT" -e "$PROD_ENV" \
        -C "cd /app/web/sites/default/files 2>/dev/null && tar cz . 2>/dev/null | base64" 2>>"$LOG_FILE" \
-       | base64 -d 2>>"$LOG_FILE" | tar xz -C "$fdst" >>"$LOG_FILE" 2>&1; then
-    log "Pulled prod files into web/sites/default/files"
+       | base64 -d 2>>"$LOG_FILE" \
+       | ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" tar xz -C /app/web/sites/default/files ) >>"$LOG_FILE" 2>&1; then
+    log "Pulled prod files into the container's files volume"
+    ( cd "$PROJECT_DIR" && docker-compose exec -T "$CLI_SERVICE" drush cr ) >>"$LOG_FILE" 2>&1 || true
   else
     warn "files pull skipped (non-fatal) — DB/UUID synced; some images may 404 locally"
   fi
