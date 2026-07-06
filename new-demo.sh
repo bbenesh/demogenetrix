@@ -540,6 +540,10 @@ dashboard_url() {
 
 local_url() { printf 'http://%s.docker.amazee.io' "$PROJECT"; }
 
+# Copy/paste commands that mint a one-time admin login link (no stored secret).
+login_local_cmd()  { printf 'cd %s && docker-compose exec cli drush uli' "$PROJECT_DIR"; }
+login_lagoon_cmd() { printf 'lagoon -l %s ssh -p %s -e %s -C "drush uli"' "$LAGOON_CTX" "$PROJECT" "$PROD_ENV"; }
+
 demo_cheatsheet() {
   if [ "$STACK" = "drupal" ]; then
     cat <<TXT
@@ -586,6 +590,13 @@ write_receipt_file() {
     fi
     printf '\n## Run the demo\n\n'
     demo_cheatsheet
+    if [ "$STACK" = "drupal" ]; then
+      local fence='```'
+      printf '\n## Log in\n\n'
+      printf 'Mint a one-time admin login link (no password needed) — copy/paste, then click the URL it prints:\n\n'
+      printf 'Local:\n\n%ssh\n%s\n%s\n\n' "$fence" "$(login_local_cmd)" "$fence"
+      printf 'Lagoon (prod):\n\n%ssh\n%s\n%s\n' "$fence" "$(login_lagoon_cmd)" "$fence"
+    fi
     printf '\n_Full log: %s_\n' "$LOG_FILE"
   } > "$f" 2>/dev/null || true
   log "Wrote $f"
@@ -615,6 +626,12 @@ finish() {
   printf '  %sLog%s          %s\n' "$C_BOLD" "$C_RESET" "$LOG_FILE"
   echo
   demo_cheatsheet
+  if [ "$STACK" = "drupal" ]; then
+    echo
+    printf '  %sLog in (one-time link, no password):%s\n' "$C_BOLD" "$C_RESET"
+    printf '    Local:   %s\n' "$(login_local_cmd)"
+    printf '    Lagoon:  %s\n' "$(login_lagoon_cmd)"
+  fi
   echo
   if $DRY_RUN; then
     dim "Dry run complete — nothing was changed."
